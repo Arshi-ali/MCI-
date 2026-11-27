@@ -44,35 +44,32 @@ typedef struct {
 /* USER CODE BEGIN PD */
 
 #define DT            0.01f      // 100 Hz, must match TIM6 (PSC 479, ARR 999)
-#define ALPHA         0.98f      // gyro weight in the complementary filter
+#define ALPHA         0.98f      // gyro weight
 #define RAD_TO_DEG    57.2958f
-#define CAL_SAMPLES   100        // one startup calibration, approximately 1 second
-#define CAL_STILL_DPS 12.0f      // maximum gyro rate spread during calibration
-#define CAL_UPRIGHT_TOL_DEG 20.0f // reject startup if tilted too far from upright
-#define CAL_GRAVITY_MIN_G 0.65f  // gravity magnitude sanity check
-#define CAL_GRAVITY_MAX_G 1.35f
+#define CAL_SAMPLES   50
 #define UART_DIVIDER  5          // 100 Hz / 5 = 20 Hz print rate
-
+ 
 #define ACC_SCALE     0.0039f    // g per LSB (10-bit, 3.9 mg/LSB)
-#define GYRO_SENS     0.0175f    // dps per LSB at 500 dps full scale
+#define GYRO_SENS     0.0175f    // dps per LSB at 500 dps full scale (was 0.00875 at 245 dps, which clipped at ~287 dps)
 #define ACC_SIGN      1.0f       // flip to -1.0f if the angle sign is wrong
 #define GYRO_SIGN     1.0f       // verify sign against accelerometer angle
 
-// ---------------- Balance controller (PID) ----------------
-//   command = KP * error  +  KI * (sum of error * DT)  +  KD * gyro_rate
-//   error     = filtered angle - upright reference   (degrees)
-//   gyro_rate = angular velocity from the gyro        (deg/s)  -> the D term
-#define ENABLE_MOTORS  1         // 0 = monitor only, 1 = allow motors
-#define MOTOR_SIGN     1.0f      // change to -1.0 if correction goes wrong way
-#define KP             14.0f     // to try a stiffer Kp raise KD with it: KD = KP / 14
-#define KD             1.0f      // (16 -> 1.15, 18 -> 1.3, 20 -> 1.45)
-#define KI             0.0f      // tested: balances well
-#define I_LIMIT        40.0f     // the I term can never exceed +-this (anti-windup)
-#define I_ZONE_DEG     10.0f     // the I term only accumulates when |error| < this
-#define MAX_PWM        650.0f    // PWM timer period is 999
-#define MIN_PWM        140.0f    // lowest PWM at which the motors actually move
-#define FALL_ANGLE_DEG 55.0f     // beyond this tilt the motors are switched off
+// Balance controller: first verify direction with wheels in the air.
+#define ENABLE_MOTORS 1         // 0 = monitor only, 1 = allow motors
+#define MOTOR_SIGN 1.0f         // change to -1.0 if correction goes wrong way
+#define KP 14.0f                // starting point, not calibrated gains
+#define KD 1.0f
+#define MAX_PWM 650.0f          // PWM timer period is 999
+#define DEAD_ZONE_DEG 0.0f
+#define FALL_ANGLE_DEG 45.0f
 
+// --- Recovery experiments: change ONE at a time. Defaults = your tested baseline. ---
+#define ANGLE_TRIM_DEG 0.0f     // shifts the balance point; tune in 0.5 deg steps
+#define KI             0.0f     // 0 = pure PD (baseline). Try 0.5 to 2.0 later
+#define I_LIMIT        100.0f   // max size of the integral term (PWM units, anti-windup)
+#define I_ZONE_DEG     10.0f    // integrate only when |error| is below this
+#define DEADBAND_COMP  1        // 0 = baseline max(|u|,MIN_PWM); 1 = MIN_PWM + scaled |u|
+ 
 /* Gyroscope (SPI) */
 #define G_CTRL_REG1   0x20
 #define G_CTRL_REG1_V 0xCF       // 760 Hz ODR, power on, XYZ enabled
@@ -98,6 +95,8 @@ typedef struct {
 #define A_OUT_Z_L     0x2C
 #define A_OUT_Z_H     0x2D
 
+
+#define MIN_PWM 140.0f          // provisional starting compensation; calibrate on hardware
 #define RIGHT_MOTOR_REVERSED 0 // change to 1 if right wheel runs backwards
 #define LEFT_MOTOR_REVERSED  0 // change to 1 if left wheel runs backwards
 /* USER CODE END PD */
@@ -123,18 +122,17 @@ PCD_HandleTypeDef hpcd_USB_FS;
 
 sensor acc  = {0};
 sensor gyro = {0};
-
-volatile float shared_angle = 0;         // filtered angle
-volatile float shared_output = 0;        // requested PID output (for UART)
-volatile float shared_integral = 0;      // I term (for UART)
-volatile int16_t shared_applied_pwm = 0; // signed PWM actually sent to the motors
-float upright_angle = 0;                 // reference measured at startup
+ 
+volatile float shared_angle = 0;      // filtered angle
+volatile float shared_output = 0;     // requested PD output for UART
+volatile int16_t shared_applied_pwm = 0; // signed PWM actually sent to motors
+float upright_angle = 0;             // reference captured while held upright
 volatile uint8_t controller_enabled = 0;
-volatile float shared_acc   = 0;         // accelerometer angle
-volatile float shared_gyro  = 0;         // gyro rate
+volatile float shared_acc   = 0;      // accelerometer angle
+volatile float shared_gyro  = 0;      // gyro rate
 volatile uint8_t  display_flag = 0;
 volatile uint32_t i2c_errors   = 0;
-
+ 
 char msg[128];
 
 /* USER CODE END PV */
@@ -159,7 +157,7 @@ static void MX_TIM6_Init(void);
 // void LeftMotor_Forward(uint16_t speed);
 // void LeftMotor_Backward(uint16_t speed);
 
-void Motors_Stop(void);  // Declare before Calibrate_Startup() calls it
+// void Motors_Stop(void);
 
 
 static inline void cs_low(void)  { HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, GPIO_PIN_RESET); }
@@ -266,91 +264,14 @@ void Offset_LSM(sensor *a) {
   a->x_offset = a->y_offset = a->z_offset = 0.0f;
 }
  
-/* ---------- One-time startup calibration ---------- */
-// Hold the robot physically upright and still while the red LED is on.
-// Take one set of samples to calculate the gyro Y offset and upright reference.
-// If the samples are not valid, do NOT arm the motors; reset to try again.
-// This calibration is NOT repeated during balancing.
-uint8_t Calibrate_Startup(void)
-{
-    float sum_gy = 0.0f;
-    float sum_ax = 0.0f, sum_ay = 0.0f, sum_az = 0.0f;
-    float gy_min = 1000.0f, gy_max = -1000.0f;
-
-    Motors_Stop();
-    HAL_GPIO_WritePin(GPIOE, LD3_Pin, GPIO_PIN_SET); // Red LED ON: keep still
-
-    // Remove any previous bias before taking the gyro readings.
-    gyro.x_offset = 0.0f;
-    gyro.y_offset = 0.0f;
-    gyro.z_offset = 0.0f;
-
-    for (int i = 0; i < CAL_SAMPLES; i++) {
-        Read_Gyro(&gyro);
-        Read_LSM(&acc);
-
-        if (i2c_errors != 0) {
-            const char *error_msg = "CAL FAILED: sensor read error; reset board\r\n";
-            HAL_UART_Transmit(&huart2, (uint8_t *)error_msg,
-                              strlen(error_msg), 30);
-            return 0; // Red LED stays ON, motors stay OFF
-        }
-
-        sum_gy += gyro.y;
-        sum_ax += acc.x;
-        sum_ay += acc.y;
-        sum_az += acc.z;
-        if (gyro.y < gy_min) gy_min = gyro.y;
-        if (gyro.y > gy_max) gy_max = gyro.y;
-        HAL_Delay(10);
-    }
-
-    float gyro_spread = gy_max - gy_min;
-    float gyro_bias = sum_gy / CAL_SAMPLES;
-    float gravity_g = sqrtf(sum_ax * sum_ax + sum_ay * sum_ay +
-                            sum_az * sum_az) / CAL_SAMPLES;
-
-    // Average the gravity vector BEFORE atan2f to avoid +/-180 deg wrap issues.
-    float measured_upright = ACC_SIGN * atan2f(sum_ax, sum_az) * RAD_TO_DEG;
-
-    // This mounting has the upright angle near +180 or -180 degrees.
-    float from_upright = fabsf(180.0f - fabsf(measured_upright));
-
-    uint8_t valid = isfinite(measured_upright) && isfinite(gyro_bias) &&
-                    isfinite(gyro_spread) && isfinite(gravity_g) &&
-                    gyro_spread < CAL_STILL_DPS &&
-                    from_upright < CAL_UPRIGHT_TOL_DEG &&
-                    gravity_g > CAL_GRAVITY_MIN_G &&
-                    gravity_g < CAL_GRAVITY_MAX_G;
-
-    if (!valid) {
-        snprintf(msg, sizeof(msg),
-                 "CAL FAILED: angle=%.2f spread=%.2f gravity=%.2f; reset upright\r\n",
-                 measured_upright, gyro_spread, gravity_g);
-        HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), 30);
-        return 0; // Do not accept a bad starting angle
-    }
-
-    gyro.y_offset = gyro_bias;
-    upright_angle = measured_upright; // This stays fixed during balancing
-    shared_angle = upright_angle;     // Initialize filter at same reference
-
-    snprintf(msg, sizeof(msg),
-             "CAL OK: upright=%.2f deg, gyro_bias=%.2f dps, spread=%.2f dps\r\n",
-             upright_angle, gyro.y_offset, gyro_spread);
-    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), 30);
-
-    HAL_GPIO_WritePin(GPIOE, LD3_Pin, GPIO_PIN_RESET); // Red LED OFF: done
-    return 1;
-}
-
 /* ---------- Angle math ---------- */
 // Tilt about the Y axis: gravity moves between the X and Z axes
 float Acc_Angle(const sensor *a) {
   return ACC_SIGN * atan2f(a->x, a->z) * RAD_TO_DEG;
 }
-
+ 
 // angle = 0.98 * (angle + gyro * dt) + 0.02 * acc
+
 float Filter_Angle(float prev_angle, float gyro_rate, float acc_angle)
 {
     float predicted = prev_angle + gyro_rate * DT;
@@ -363,9 +284,11 @@ float Filter_Angle(float prev_angle, float gyro_rate, float acc_angle)
     return predicted + (1.0f - ALPHA) * difference;
 }
 
-// Angle error in degrees, wrapped to -180..180 (the angle sits near +-180 on this mounting).
+ 
+// Comma-separated: acc_angle, gyro_rate, filtered_angle
+// Angle error in degrees, wrapped to -180..180 for different mounting angles.
 float Angle_Error(float angle) {
-  float error = angle - upright_angle;
+  float error = angle - (upright_angle + ANGLE_TRIM_DEG);
   while (error > 180.0f) error -= 360.0f;
   while (error < -180.0f) error += 360.0f;
   return error;
@@ -377,8 +300,6 @@ void Motors_Stop(void) {
     shared_applied_pwm = 0;
 }
 
-// command is in "PWM-like" units. The motors do not move below MIN_PWM, so the output
-// starts at MIN_PWM and grows with |command|, reaching MAX_PWM when |command| = MAX_PWM.
 void Motors_Drive(float command)
 {
     float magnitude = fabsf(command);
@@ -387,8 +308,12 @@ void Motors_Drive(float command)
         return;
     }
 
+#if DEADBAND_COMP
+    // Start at MIN_PWM (motor just moves) and grow with |u|, reaching MAX_PWM at |u| = MAX_PWM
     magnitude = MIN_PWM + magnitude * (MAX_PWM - MIN_PWM) / MAX_PWM;
+#endif
     if (magnitude > MAX_PWM) magnitude = MAX_PWM;
+    if (magnitude < MIN_PWM) magnitude = MIN_PWM;
     uint16_t pwm = (uint16_t)magnitude;
 
     uint8_t right_forward = (command > 0.0f) ^ RIGHT_MOTOR_REVERSED;
@@ -404,23 +329,21 @@ void Motors_Drive(float command)
     shared_applied_pwm = (command > 0.0f) ? (int16_t)pwm : -(int16_t)pwm;
 }
 
-// Prints: accelerometer angle, gyro rate, filtered angle, PID output, enable flag,
-// motor_on=1 when PWM is commanded, motor_on=0 when motors are commanded off.
-// signed PWM sent to motors and I term. 0 PWM after a fall is intentional.
-void Print_Angle(float acc_a, float gyro_r, float angle, float output, int enable, int motor_on, int applied, float integral)
+// Prints acceleration angle, gyro rate, filtered angle, PD request, enable flag,
+// signed PWM actually sent to both motors. 0 PWM after fall is intentional.
+void Print_Angle(float acc_a, float gyro_r, float angle, float output, int enable, int applied)
 {
-    snprintf(msg, sizeof(msg), "%.2f,%.2f,%.2f,%.1f,%d,%d,%d,%.1f\r\n",
-             acc_a, gyro_r, angle, output, enable, motor_on, applied, integral);
+    snprintf(msg, sizeof(msg), "%.2f,%.2f,%.2f,%.1f,%d,%d\r\n",
+             acc_a, gyro_r, angle, output, enable, applied);
     HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), 30);
 }
 
-// Runs every 10 ms (TIM6 interrupt): read sensors -> angle -> PID -> motors.
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if (htim->Instance != TIM6) return;
 
   static uint8_t counter = 0;
-  static float integral = 0.0f;   // the I term, in the same units as the PID output
+  static float integral = 0.0f;   // I term, already in PWM units
 
   // Step 1: read sensors
   uint32_t errors_before = i2c_errors;
@@ -442,24 +365,21 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   shared_gyro  = gyro_rate;
   shared_angle = new_angle;
 
-  // Step 4: PID
+  // Step 4: PD = angle correction + damping based on gyro angular velocity.
   float error = Angle_Error(new_angle);
-
-  // I term: adds up the error over time, so a constant lean (wrong balance point)
-  // slowly builds a correction. Only near upright, and clamped (anti-windup).
+  // Integral only near upright and clamped (anti-windup); stays 0 when KI = 0
   if (fabsf(error) < I_ZONE_DEG) {
     integral += KI * error * DT;
     if (integral >  I_LIMIT) integral =  I_LIMIT;
     if (integral < -I_LIMIT) integral = -I_LIMIT;
   }
-
-  float command = MOTOR_SIGN * (KP * error + integral + KD * gyro_rate);
-
+  float command = MOTOR_SIGN * (KP * error + KD * gyro_rate + integral);
   if (!isfinite(new_angle) || !isfinite(command) || fabsf(error) > FALL_ANGLE_DEG) {
     controller_enabled = 0; // fallen or invalid reading; reset to re-arm
   }
-  shared_output   = command;   // show the PID command even in monitor-only mode
-  shared_integral = integral;
+  // Keep the derivative response active near upright: no 1-degree dead zone.
+  if (fabsf(error) < DEAD_ZONE_DEG && fabsf(gyro_rate) < 0.5f) command = 0;
+  shared_output = command; // show proposed PD command even in monitor-only mode
   if (controller_enabled) Motors_Drive(command);
   else { Motors_Stop(); integral = 0.0f; }
 
@@ -550,6 +470,13 @@ int main(void)
   MX_TIM6_Init();
   /* USER CODE BEGIN 2 */
 
+  // Motors_Stop();
+  // HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);  // D10 -> PC6, TIM3_CH1
+  // HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);  // D9  -> PC7, TIM3_CH2
+  // Motors_Stop();
+  // HAL_Delay(2000);
+
+  
   // Keep motors stopped during initialization
   Motors_Stop();
 
@@ -560,18 +487,20 @@ int main(void)
   Init_LSM();
   HAL_Delay(100);
 
-  // Open COM7 and press RESET with the robot held upright and still.
-  // Calibrate ONCE, before enabling PWM or the control timer.
-  const char *cal_start = "CAL: hold robot upright and STILL for 1 second\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)cal_start, strlen(cal_start), 30);
-  if (!Calibrate_Startup()) {
-      Motors_Stop();
-      Error_Handler();        // Do not enable motors after a bad calibration
-  }
+  // Keep robot upright and stationary here
+  Offset_Gyro(&gyro);
 
-  // CSV columns for all subsequent measurements, at about 20 lines/second.
-  const char *csv_header = "acc_deg,gyro_dps,filtered_deg,pid_command,enabled,motor_on,applied_pwm,i_term\r\n";
-  HAL_UART_Transmit(&huart2, (uint8_t *)csv_header, strlen(csv_header), 30);
+  // Set the starting angle as the upright reference
+  Read_LSM(&acc);
+
+  upright_angle = Acc_Angle(&acc);
+  shared_angle = upright_angle;
+
+  // Stop if initialization failed
+  if (i2c_errors != 0 || !isfinite(upright_angle))
+  {
+      Error_Handler();
+  }
 
   // Start both PWM channels
   if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK)
@@ -599,21 +528,33 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    // RightMotor_Forward(1000);
+    // LeftMotor_Forward(1000);
+    // HAL_Delay(2000);
 
+    // Motors_Stop();
+    // HAL_Delay(1000);[]
+
+    // RightMotor_Backward(1000);
+    // LeftMotor_Backward(1000);
+    // HAL_Delay(2000);
+
+    // Motors_Stop();
+    // HAL_Delay(2000);
+
+    
     if (display_flag)
     {
       display_flag = 0;
-      __disable_irq();                // copy the shared values without the interrupt changing them
+      __disable_irq();
       float a = shared_acc;
       float g = shared_gyro;
       float f = shared_angle;
       float u = shared_output;
       int enabled = controller_enabled;
       int applied = shared_applied_pwm;
-      float i_term = shared_integral;
       __enable_irq();
-      int motor_on = (applied != 0);  // 1: nonzero PWM commanded; 0: stopped
-      Print_Angle(a, g, f, u, enabled, motor_on, applied, i_term);
+      Print_Angle(a, g, f, u, enabled, applied);
     }
   }
   /* USER CODE END 3 */
