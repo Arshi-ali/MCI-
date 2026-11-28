@@ -61,16 +61,20 @@ typedef struct {
 // Balance controller: change these gains one at a time while tuning.
 #define ENABLE_MOTORS 1         // 0 = monitor only, 1 = allow motors
 #define MOTOR_SIGN -1.0f         // change to -1.0 if correction goes wrong way
-#define KP 22.0f                // earlier working value; re-tune after the mount change
-#define KD 1.2f                  // set to 0 for the proportional-only stage
-#define KI 0.0f                  // keep 0 until P and D are stable; tune this last
-#define MAX_PWM 650.0f          // PWM timer period is 999
+
+#define KP           22.0f
+#define KD            1.5f
+#define KI            0.0f
+
+#define MIN_PWM      80.0f
+#define PWM_SMOOTH   11.5f
+#define MAX_PWM     650.0f
 #define FALL_ANGLE_DEG 45.0f
+#define DEADBAND_COMP 1
 
 #define ANGLE_TRIM_DEG 0.0f     // added to the captured upright reference
 #define I_LIMIT        100.0f   // clamp on the integral contribution (PWM units)
 #define I_ZONE_DEG     10.0f    // integrate only near upright
-#define DEADBAND_COMP  1        // retain the existing motor dead-band compensation
  
 /* Gyroscope (SPI) */
 #define G_CTRL_REG1   0x20
@@ -98,7 +102,6 @@ typedef struct {
 #define A_OUT_Z_H     0x2D
 
 
-#define MIN_PWM 140.0f          // provisional starting compensation; calibrate on hardware
 #define RIGHT_MOTOR_REVERSED 0 // change to 1 if right wheel runs backwards
 #define LEFT_MOTOR_REVERSED  0 // change to 1 if left wheel runs backwards
 /* USER CODE END PD */
@@ -351,12 +354,22 @@ void Motors_Drive(float command)
         return;
     }
 
+if (magnitude > MAX_PWM)
+    magnitude = MAX_PWM;
+
 #if DEADBAND_COMP
-    // Start at MIN_PWM (motor just moves) and grow with |u|, reaching MAX_PWM at |u| = MAX_PWM
-    magnitude = MIN_PWM + magnitude * (MAX_PWM - MIN_PWM) / MAX_PWM;
+
+    float compensation = MIN_PWM *
+        (1.0f - expf(-magnitude / PWM_SMOOTH));
+
+    magnitude += compensation *
+        (1.0f - magnitude / MAX_PWM);
+
 #endif
-    if (magnitude > MAX_PWM) magnitude = MAX_PWM;
-    if (magnitude < MIN_PWM) magnitude = MIN_PWM;
+
+if (magnitude > MAX_PWM)
+    magnitude = MAX_PWM;
+
     uint16_t pwm = (uint16_t)magnitude;
 
     uint8_t right_forward = (command > 0.0f) ^ RIGHT_MOTOR_REVERSED;
