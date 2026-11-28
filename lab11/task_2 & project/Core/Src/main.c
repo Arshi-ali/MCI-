@@ -61,8 +61,8 @@ typedef struct {
 // Balance controller: change these gains one at a time while tuning.
 #define ENABLE_MOTORS 1         // 0 = monitor only, 1 = allow motors
 #define MOTOR_SIGN -1.0f         // change to -1.0 if correction goes wrong way
-#define KP 14.0f                // earlier working value; re-tune after the mount change
-#define KD 1.0f                  // set to 0 for the proportional-only stage
+#define KP 22.0f                // earlier working value; re-tune after the mount change
+#define KD 1.2f                  // set to 0 for the proportional-only stage
 #define KI 0.0f                  // keep 0 until P and D are stable; tune this last
 #define MAX_PWM 650.0f          // PWM timer period is 999
 #define FALL_ANGLE_DEG 45.0f
