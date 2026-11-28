@@ -38,6 +38,10 @@ typedef struct {
   float x_offset, y_offset, z_offset;    // calibration offsets
 } sensor;
 
+typedef struct {
+  float integral_output;                 // integral contribution in PWM command units
+} balance_controller;
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -54,21 +58,19 @@ typedef struct {
 #define ACC_SIGN      1.0f       // flip to -1.0f if the angle sign is wrong
 #define GYRO_SIGN     1.0f       // verify sign against accelerometer angle
 
-// Balance controller: first verify direction with wheels in the air.
+// Balance controller: change these gains one at a time while tuning.
 #define ENABLE_MOTORS 1         // 0 = monitor only, 1 = allow motors
-#define MOTOR_SIGN 1.0f         // change to -1.0 if correction goes wrong way
-#define KP 14.0f                // starting point, not calibrated gains
-#define KD 1.0f
+#define MOTOR_SIGN -1.0f         // change to -1.0 if correction goes wrong way
+#define KP 14.0f                // earlier working value; re-tune after the mount change
+#define KD 1.0f                  // set to 0 for the proportional-only stage
+#define KI 0.0f                  // keep 0 until P and D are stable; tune this last
 #define MAX_PWM 650.0f          // PWM timer period is 999
-#define DEAD_ZONE_DEG 0.0f
 #define FALL_ANGLE_DEG 45.0f
 
-// --- Recovery experiments: change ONE at a time. Defaults = your tested baseline. ---
-#define ANGLE_TRIM_DEG 0.0f     // shifts the balance point; tune in 0.5 deg steps
-#define KI             0.0f     // 0 = pure PD (baseline). Try 0.5 to 2.0 later
-#define I_LIMIT        100.0f   // max size of the integral term (PWM units, anti-windup)
-#define I_ZONE_DEG     10.0f    // integrate only when |error| is below this
-#define DEADBAND_COMP  1        // 0 = baseline max(|u|,MIN_PWM); 1 = MIN_PWM + scaled |u|
+#define ANGLE_TRIM_DEG 0.0f     // added to the captured upright reference
+#define I_LIMIT        100.0f   // clamp on the integral contribution (PWM units)
+#define I_ZONE_DEG     10.0f    // integrate only near upright
+#define DEADBAND_COMP  1        // retain the existing motor dead-band compensation
  
 /* Gyroscope (SPI) */
 #define G_CTRL_REG1   0x20
@@ -124,7 +126,11 @@ sensor acc  = {0};
 sensor gyro = {0};
  
 volatile float shared_angle = 0;      // filtered angle
-volatile float shared_output = 0;     // requested PD output for UART
+volatile float shared_error = 0;
+volatile float shared_p_term = 0;
+volatile float shared_d_term = 0;
+volatile float shared_i_term = 0;
+volatile float shared_output = 0;     // requested controller output for UART
 volatile int16_t shared_applied_pwm = 0; // signed PWM actually sent to motors
 float upright_angle = 0;             // reference captured while held upright
 volatile uint8_t controller_enabled = 0;
@@ -132,8 +138,9 @@ volatile float shared_acc   = 0;      // accelerometer angle
 volatile float shared_gyro  = 0;      // gyro rate
 volatile uint8_t  display_flag = 0;
 volatile uint32_t i2c_errors   = 0;
+static balance_controller balance_pid = {0};
  
-char msg[128];
+char msg[160];
 
 /* USER CODE END PV */
 
@@ -294,6 +301,42 @@ float Angle_Error(float angle) {
   return error;
 }
 
+static uint8_t Read_Control_Sensors(float *acc_angle, float *gyro_rate) {
+  uint32_t errors_before = i2c_errors;
+  Read_LSM(&acc);
+  Read_Gyro(&gyro);
+  if (i2c_errors != errors_before) return 0;
+
+  *acc_angle = Acc_Angle(&acc);
+  *gyro_rate = GYRO_SIGN * gyro.y;
+  return 1;
+}
+
+static void BalanceController_Reset(void) {
+  balance_pid.integral_output = 0.0f;
+}
+
+static float BalanceController_Update(float error, float gyro_rate,
+                                      uint8_t allow_integral,
+                                      float *p_term, float *d_term,
+                                      float *i_term) {
+  *p_term = KP * error;
+  *d_term = KD * gyro_rate;
+
+  if (allow_integral && fabsf(error) < I_ZONE_DEG) {
+    balance_pid.integral_output += KI * error * DT;
+    if (balance_pid.integral_output > I_LIMIT)
+      balance_pid.integral_output = I_LIMIT;
+    if (balance_pid.integral_output < -I_LIMIT)
+      balance_pid.integral_output = -I_LIMIT;
+  } else {
+    balance_pid.integral_output = 0.0f;
+  }
+
+  *i_term = balance_pid.integral_output;
+  return MOTOR_SIGN * (*p_term + *d_term + *i_term);
+}
+
 void Motors_Stop(void) {
     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
@@ -329,107 +372,88 @@ void Motors_Drive(float command)
     shared_applied_pwm = (command > 0.0f) ? (int16_t)pwm : -(int16_t)pwm;
 }
 
-// Prints acceleration angle, gyro rate, filtered angle, PD request, enable flag,
-// signed PWM actually sent to both motors. 0 PWM after fall is intentional.
-void Print_Angle(float acc_a, float gyro_r, float angle, float output, int enable, int applied)
+// CSV columns: accel angle, gyro rate, filtered angle, error, P, D, I,
+// requested output, enabled flag, applied PWM, I2C error count.
+void Print_Angle(float acc_a, float gyro_r, float angle, float error,
+                 float p_term, float d_term, float i_term, float output,
+                 int enable, int applied, uint32_t sensor_errors)
 {
-    snprintf(msg, sizeof(msg), "%.2f,%.2f,%.2f,%.1f,%d,%d\r\n",
-             acc_a, gyro_r, angle, output, enable, applied);
+    snprintf(msg, sizeof(msg), "%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%d,%d,%lu\r\n",
+             acc_a, gyro_r, angle, error, p_term, d_term, i_term, output,
+             enable, applied, (unsigned long)sensor_errors);
     HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), 30);
 }
 
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
-{
-  if (htim->Instance != TIM6) return;
+static void Balance_Control_Tick(void) {
+  static uint8_t print_counter = 0;
+  float acc_angle;
+  float gyro_rate;
 
-  static uint8_t counter = 0;
-  static float integral = 0.0f;   // I term, already in PWM units
-
-  // Step 1: read sensors
-  uint32_t errors_before = i2c_errors;
-  Read_LSM(&acc);
-  Read_Gyro(&gyro);
-  if (i2c_errors != errors_before) {
-    controller_enabled = 0; // sensor fault: stop, needs reset to retry
+  if (!Read_Control_Sensors(&acc_angle, &gyro_rate)) {
+    controller_enabled = 0;
+    BalanceController_Reset();
+    shared_p_term = 0.0f;
+    shared_d_term = 0.0f;
+    shared_i_term = 0.0f;
+    shared_output = 0.0f;
     Motors_Stop();
+    display_flag = 1;
     return;
   }
 
-  // Step 2: angle from accel, rate from gyro (Y axis), complementary filter
-  float acc_angle  = Acc_Angle(&acc);
-  float gyro_rate  = GYRO_SIGN * gyro.y;
-  float new_angle  = Filter_Angle(shared_angle, gyro_rate, acc_angle);
+  float new_angle = Filter_Angle(shared_angle, gyro_rate, acc_angle);
 
-  // Step 3: publish shared values
   shared_acc   = acc_angle;
   shared_gyro  = gyro_rate;
   shared_angle = new_angle;
 
-  // Step 4: PD = angle correction + damping based on gyro angular velocity.
   float error = Angle_Error(new_angle);
-  // Integral only near upright and clamped (anti-windup); stays 0 when KI = 0
-  if (fabsf(error) < I_ZONE_DEG) {
-    integral += KI * error * DT;
-    if (integral >  I_LIMIT) integral =  I_LIMIT;
-    if (integral < -I_LIMIT) integral = -I_LIMIT;
+  if (!isfinite(new_angle) || !isfinite(gyro_rate) || !isfinite(error) ||
+      fabsf(error) > FALL_ANGLE_DEG) {
+    controller_enabled = 0;
+    BalanceController_Reset();
   }
-  float command = MOTOR_SIGN * (KP * error + KD * gyro_rate + integral);
-  if (!isfinite(new_angle) || !isfinite(command) || fabsf(error) > FALL_ANGLE_DEG) {
-    controller_enabled = 0; // fallen or invalid reading; reset to re-arm
-  }
-  // Keep the derivative response active near upright: no 1-degree dead zone.
-  if (fabsf(error) < DEAD_ZONE_DEG && fabsf(gyro_rate) < 0.5f) command = 0;
-  shared_output = command; // show proposed PD command even in monitor-only mode
-  if (controller_enabled) Motors_Drive(command);
-  else { Motors_Stop(); integral = 0.0f; }
 
-  // Step 5: slow down UART rate (100 Hz / 5 = 20 Hz)
-  if (++counter >= UART_DIVIDER) {
-    counter = 0;
+  float p_term = 0.0f;
+  float d_term = 0.0f;
+  float i_term = 0.0f;
+  float command = 0.0f;
+  if (isfinite(new_angle) && isfinite(gyro_rate) && isfinite(error)) {
+    command = BalanceController_Update(error, gyro_rate, controller_enabled,
+                                       &p_term, &d_term, &i_term);
+  }
+  if (!isfinite(command)) {
+    controller_enabled = 0;
+    BalanceController_Reset();
+    p_term = d_term = i_term = command = 0.0f;
+  }
+
+  shared_error   = error;
+  shared_p_term  = p_term;
+  shared_d_term  = d_term;
+  shared_i_term  = i_term;
+  shared_output  = command;
+
+  if (controller_enabled) Motors_Drive(command);
+  else {
+    Motors_Stop();
+    BalanceController_Reset();
+  }
+
+  if (++print_counter >= UART_DIVIDER) {
+    print_counter = 0;
     display_flag = 1;
   }
+}
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+  if (htim->Instance == TIM6) Balance_Control_Tick();
 }
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
-// /* =============== RIGHT MOTOR =============== */
-// void RightMotor_Forward(uint16_t speed)
-// {
-//     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, GPIO_PIN_SET);    // D8 = PC2
-//     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_RESET);  // D12 = PC8
-//     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, speed);  // D10 = PC6
-// }
-
-// void RightMotor_Backward(uint16_t speed)
-// {
-//     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, GPIO_PIN_RESET);  // D8 = PC2
-//     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_SET);    // D12 = PC8
-//     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, speed);  // D10 = PC6
-// }
-
-// /* ================ LEFT MOTOR ================ */
-// void LeftMotor_Forward(uint16_t speed)
-// {
-//     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_SET);    // D7 = PA1
-//     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET);  // D6 = PB0
-//     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, speed);  // D9 = PC7
-// }
-
-// void LeftMotor_Backward(uint16_t speed)
-// {
-//     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);  // D7 = PA1
-//     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);    // D6 = PB0
-//     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, speed);  // D9 = PC7
-// }
-
-// void Motors_Stop(void)
-// {
-//     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
-//     __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
-// }
 
 /* USER CODE END 0 */
 
@@ -528,21 +552,6 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    // RightMotor_Forward(1000);
-    // LeftMotor_Forward(1000);
-    // HAL_Delay(2000);
-
-    // Motors_Stop();
-    // HAL_Delay(1000);[]
-
-    // RightMotor_Backward(1000);
-    // LeftMotor_Backward(1000);
-    // HAL_Delay(2000);
-
-    // Motors_Stop();
-    // HAL_Delay(2000);
-
-    
     if (display_flag)
     {
       display_flag = 0;
@@ -550,11 +559,16 @@ int main(void)
       float a = shared_acc;
       float g = shared_gyro;
       float f = shared_angle;
+      float e = shared_error;
+      float p = shared_p_term;
+      float d = shared_d_term;
+      float i = shared_i_term;
       float u = shared_output;
       int enabled = controller_enabled;
       int applied = shared_applied_pwm;
+      uint32_t sensor_errors = i2c_errors;
       __enable_irq();
-      Print_Angle(a, g, f, u, enabled, applied);
+      Print_Angle(a, g, f, e, p, d, i, u, enabled, applied, sensor_errors);
     }
   }
   /* USER CODE END 3 */
