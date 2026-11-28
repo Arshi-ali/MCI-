@@ -53,7 +53,8 @@ typedef struct {
 #define CAL_SAMPLES   50
 #define UART_DIVIDER  5          // 100 Hz / 5 = 20 Hz print rate
  
-#define ACC_SCALE     0.0039f    // g per LSB (10-bit, 3.9 mg/LSB)
+#define ACC_SCALE     0.0039f    // g per LSB (10
+// -bit, 3.9 mg/LSB)
 #define GYRO_SENS     0.0175f    // dps per LSB at 500 dps full scale (was 0.00875 at 245 dps, which clipped at ~287 dps)
 #define ACC_SIGN      1.0f       // flip to -1.0f if the angle sign is wrong
 #define GYRO_SIGN     1.0f       // verify sign against accelerometer angle
@@ -63,8 +64,8 @@ typedef struct {
 #define MOTOR_SIGN -1.0f         // change to -1.0 if correction goes wrong way
 
 #define KP 22.0f
-#define KD  1.5f
-#define KI  0.0f
+#define KD  1.4
+#define KI  0.05f
 
 #define DEADBAND_COMP   1
 #define PWM_MIN         70
