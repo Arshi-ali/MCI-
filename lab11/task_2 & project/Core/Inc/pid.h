@@ -14,7 +14,8 @@ typedef struct {
 } BalancePID_Terms;
 
 void BalancePID_Reset(BalancePID_State *state);
-float BalancePID_AngleError(float angle_deg, float upright_angle_deg);
+float BalancePID_AngleError(float angle_deg, float upright_angle_deg,
+                            float motion_tilt_deg);
 float BalancePID_Update(BalancePID_State *state, float error_deg,
                         float gyro_rate_dps, uint8_t allow_integral,
                         BalancePID_Terms *terms);

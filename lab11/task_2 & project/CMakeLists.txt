@@ -48,6 +48,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/imu.c
     Core/Src/motor.c
     Core/Src/balance.c
+    Core/Src/motion.c
     Core/Src/uart.c
 )
 

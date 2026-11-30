@@ -5,8 +5,10 @@ void BalancePID_Reset(BalancePID_State *state) {
   if (state != 0) state->integral_output = 0.0f;
 }
 
-float BalancePID_AngleError(float angle_deg, float upright_angle_deg) {
-  float error = angle_deg - (upright_angle_deg + ANGLE_TRIM_DEG);
+float BalancePID_AngleError(float angle_deg, float upright_angle_deg,
+                            float motion_tilt_deg) {
+  float error = angle_deg - (upright_angle_deg + ANGLE_TRIM_DEG +
+                             motion_tilt_deg);
 
   while (error > 180.0f) error -= 360.0f;
   while (error < -180.0f) error += 360.0f;
