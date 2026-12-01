@@ -115,6 +115,8 @@ void Motion_Update(float upright_error_deg) {
       break;
 
     case MOTION_STATE_WAITING:
+      /* Keep balancing at the upright reference while waiting for stability. */
+      motion.tilt_deg = 0.0f;
       if (fabsf(upright_error_deg) <= MOTION_STABLE_DEG) {
         if (motion.stability_timing == 0U) {
           motion.stability_timing = 1U;

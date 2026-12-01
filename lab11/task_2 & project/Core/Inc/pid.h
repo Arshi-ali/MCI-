@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 typedef struct {
-  float integral_output;
+  float integral;
 } BalancePID_State;
 
 typedef struct {

@@ -14,6 +14,10 @@
 #include <math.h>
 #include <stddef.h>
 
+#if (UPRIGHT_AVERAGING != 0U) && (UPRIGHT_AVERAGING != 1U)
+#error "UPRIGHT_AVERAGING must be 0 or 1"
+#endif
+
 typedef struct {
   volatile float accel_angle_deg;
   volatile float gyro_rate_dps;
@@ -32,6 +36,62 @@ typedef struct {
 static RobotControlState control_state;
 static BalancePID_State pid_state;
 static float upright_angle_deg;
+
+#if UPRIGHT_AVERAGING == 1U
+static void WaitForSamplePeriod(uint32_t sample_start, uint32_t period_ms) {
+  uint32_t elapsed = HAL_GetTick() - sample_start;
+
+  if (elapsed < period_ms) HAL_Delay(period_ms - elapsed);
+}
+#endif
+
+static uint8_t CalibrateUprightReference(void) {
+#if UPRIGHT_AVERAGING == 1U
+  float accel_angle_deg;
+  float gyro_rate_dps;
+  float angle_sum = 0.0f;
+  uint32_t total_samples = (uint32_t)SETPOINT_SETTLE + SETPOINT_SAMPLES;
+  uint32_t initial_sample_start = HAL_GetTick();
+
+  if (SETPOINT_SAMPLES == 0U ||
+      !IMU_ReadBalanceSample(&accel_angle_deg, &gyro_rate_dps)) {
+    return 0U;
+  }
+
+  /* Start the complementary filter from a valid accelerometer angle. */
+  control_state.accel_angle_deg = accel_angle_deg;
+  control_state.gyro_rate_dps = gyro_rate_dps;
+  control_state.filtered_angle_deg = accel_angle_deg;
+  WaitForSamplePeriod(initial_sample_start, SETPOINT_DELAY_MS);
+
+  for (uint32_t i = 0U; i < total_samples; i++) {
+    uint32_t sample_start = HAL_GetTick();
+
+    if (!IMU_ReadBalanceSample(&accel_angle_deg, &gyro_rate_dps)) return 0U;
+
+    control_state.accel_angle_deg = accel_angle_deg;
+    control_state.gyro_rate_dps = gyro_rate_dps;
+    control_state.filtered_angle_deg = IMU_FilterAngle(
+        control_state.filtered_angle_deg, gyro_rate_dps, accel_angle_deg);
+    if (!isfinite(control_state.filtered_angle_deg)) return 0U;
+
+    if (i >= SETPOINT_SETTLE) {
+      angle_sum += control_state.filtered_angle_deg;
+    }
+
+    WaitForSamplePeriod(sample_start, SETPOINT_DELAY_MS);
+  }
+
+  upright_angle_deg = angle_sum / (float)SETPOINT_SAMPLES;
+#else
+  if (!IMU_ReadAccelerometerAngle(&upright_angle_deg)) return 0U;
+  control_state.accel_angle_deg = upright_angle_deg;
+  control_state.filtered_angle_deg = upright_angle_deg;
+#endif
+
+  return isfinite(upright_angle_deg) ? 1U : 0U;
+}
+
 /* Use existing Discovery-board LEDs to show the controller state. */
 static void Status_Update(void) {
   uint16_t status_leds = LD3_Pin | LD4_Pin | LD5_Pin | LD6_Pin;
@@ -79,8 +139,6 @@ HAL_StatusTypeDef RobotControl_Init(I2C_HandleTypeDef *i2c,
                                     SPI_HandleTypeDef *spi,
                                     TIM_HandleTypeDef *motor_timer,
                                     UART_HandleTypeDef *uart) {
-  float accel_angle_deg;
-
   if (i2c == NULL || spi == NULL || motor_timer == NULL)
     return HAL_ERROR;
 #if ENABLE_TELEMETRY
@@ -110,20 +168,16 @@ HAL_StatusTypeDef RobotControl_Init(I2C_HandleTypeDef *i2c,
   MotorDriver_Stop();
 
   IMU_Bind(i2c, spi);
-  IMU_InitGyroscope();
+  if (!IMU_InitGyroscope()) return HAL_ERROR;
   HAL_Delay(100U);
   IMU_InitAccelerometer();
   HAL_Delay(100U);
-  IMU_CalibrateGyroscope(CAL_SAMPLES, 10U);
+  if (!IMU_CalibrateGyroscope(CAL_SAMPLES, 10U)) return HAL_ERROR;
 
-  if (!IMU_ReadAccelerometerAngle(&accel_angle_deg) ||
-      IMU_GetI2CErrors() != 0U || !isfinite(accel_angle_deg)) {
-    return HAL_ERROR;
-  }
-
-  upright_angle_deg = accel_angle_deg;
-  control_state.accel_angle_deg = accel_angle_deg;
-  control_state.filtered_angle_deg = accel_angle_deg;
+  if (!CalibrateUprightReference()) return HAL_ERROR;
+#if ENABLE_TELEMETRY
+  RobotTelemetry_PrintUprightReference(upright_angle_deg);
+#endif
 
   if (MotorDriver_StartPWM() != HAL_OK) return HAL_ERROR;
 
@@ -145,8 +199,7 @@ void RobotControl_Tick(void) {
   float command = 0.0f;
   BalancePID_Terms terms = {0.0f, 0.0f, 0.0f};
 
-  if (!IMU_ReadBalanceSample(&accel_angle_deg, &gyro_rate_dps) ||
-      !isfinite(accel_angle_deg) || !isfinite(gyro_rate_dps)) {
+  if (!IMU_ReadBalanceSample(&accel_angle_deg, &gyro_rate_dps)) {
     StopAfterFault();
     return;
   }

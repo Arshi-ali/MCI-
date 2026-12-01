@@ -20,6 +20,7 @@ typedef struct {
 } RobotTelemetryFrame;
 
 void RobotTelemetry_Init(UART_HandleTypeDef *uart);
+void RobotTelemetry_PrintUprightReference(float angle_deg);
 void RobotTelemetry_Send(const RobotTelemetryFrame *frame);
 
 #endif /* UART_H */
