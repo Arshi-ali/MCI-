@@ -23,9 +23,9 @@
 #define KD                    1.35f
 #define KI                    2.0f
 #define ANGLE_TRIM_DEG        0.0f
-#define ENABLE_TELEMETRY      1U      // 1 = print diagnostics on USART2
-#define MOTION_TILT_DEG       1.0f    // forward lean target for straight motion
-#define MOTION_MAX_TILT_DEG   1.0f    // limit the commanded lean
+#define ENABLE_TELEMETRY      1U      // 1 = print diagnostics on USART1
+#define MOTION_TILT_DEG       4.0f    // forward lean target for straight motion
+#define MOTION_MAX_TILT_DEG   4.0f    // limit the commanded lean
 #define MOTION_RAMP_DEG_SEC   0.5f    // ramp the lean in gradually
 #define MOTION_FORWARD_SIGN   1.0f    // set -1.0f if the robot leans backward
 #define MOTION_START_DELAY_MS 2000U   // require this long of stable balancing
@@ -40,7 +40,7 @@
 #define PWM_M                 80.0f
 #define PWM_SMOOTH            11.5f
 #define PWM_ACTIVATION        3.0f
-#define MAX_PWM               650.0f
+#define MAX_PWM               1000.0f
 #define RIGHT_MOTOR_REVERSED  0U
 #define LEFT_MOTOR_REVERSED   0U
 

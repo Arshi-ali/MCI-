@@ -25,7 +25,8 @@ static MotionControl motion;
 
 static uint8_t Button_PressedEvent(void) {
   uint32_t now = HAL_GetTick();
-  GPIO_PinState raw = HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+  GPIO_PinState raw = HAL_GPIO_ReadPin(USER_BUTTON_GPIO_Port,
+                                      USER_BUTTON_Pin);
 
   if (motion.button.initialized == 0U) {
     motion.button.raw_state = raw;
