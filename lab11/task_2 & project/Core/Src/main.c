@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "balance.h"
+#include "qtr.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -109,6 +110,11 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM6_Init();
   /* USER CODE BEGIN 2 */
+  if (QTR_Init() != HAL_OK)
+  {
+    Error_Handler();
+  }
+
   if (RobotControl_Init(&hi2c1, &hspi1, &htim3, &huart1) != HAL_OK)
   {
     Error_Handler();
@@ -129,6 +135,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    QTR_Service();
     RobotControl_Service();
   }
 /* USER CODE END 3 */

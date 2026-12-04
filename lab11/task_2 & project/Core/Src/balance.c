@@ -6,6 +6,7 @@
 #include "imu.h"
 #include "motor.h"
 #include "motion.h"
+#include "qtr.h"
 
 #if ENABLE_TELEMETRY
 #include "uart.h"
@@ -27,7 +28,14 @@ typedef struct {
   volatile float d_term;
   volatile float i_term;
   volatile float command;
+  volatile float line_turn;
   volatile uint8_t controller_enabled;
+  volatile uint16_t qtr_raw[QTR_SENSOR_COUNT];
+  volatile uint16_t qtr_calibrated[QTR_SENSOR_COUNT];
+  volatile uint16_t qtr_position;
+  volatile int16_t qtr_error;
+  volatile uint8_t qtr_line_found;
+  volatile uint8_t qtr_valid;
 #if ENABLE_TELEMETRY
   volatile uint8_t display_pending;
 #endif
@@ -36,6 +44,35 @@ typedef struct {
 static RobotControlState control_state;
 static BalancePID_State pid_state;
 static float upright_angle_deg;
+static float line_integral;
+static float previous_line_error;
+static uint8_t line_error_initialized;
+
+static void LineController_Reset(void) {
+  line_integral = 0.0f;
+  previous_line_error = 0.0f;
+  line_error_initialized = 0U;
+}
+
+static float LineController_Update(float line_error, uint8_t line_found) {
+  float derivative = 0.0f;
+  float turn;
+
+  if (line_found != 0U) line_integral += line_error * DT;
+  if (line_integral > LINE_I_LIMIT) line_integral = LINE_I_LIMIT;
+  if (line_integral < -LINE_I_LIMIT) line_integral = -LINE_I_LIMIT;
+
+  if (line_error_initialized != 0U)
+    derivative = (line_error - previous_line_error) / DT;
+  previous_line_error = line_error;
+  line_error_initialized = 1U;
+
+  turn = LINE_STEERING_SIGN *
+      (LINE_KP * line_error + LINE_KI * line_integral + LINE_KD * derivative);
+  if (turn > LINE_TURN_LIMIT) turn = LINE_TURN_LIMIT;
+  if (turn < -LINE_TURN_LIMIT) turn = -LINE_TURN_LIMIT;
+  return turn;
+}
 
 #if UPRIGHT_AVERAGING == 1U
 static void WaitForSamplePeriod(uint32_t sample_start, uint32_t period_ms) {
@@ -105,7 +142,7 @@ static void Status_Update(void) {
         active_led = LD5_Pin;
         break;
       case MOTION_STATE_RAMPING:
-      case MOTION_STATE_FORWARD:
+      case MOTION_STATE_FOLLOWING:
         active_led = LD4_Pin;
         break;
       case MOTION_STATE_BALANCING:
@@ -156,11 +193,21 @@ HAL_StatusTypeDef RobotControl_Init(I2C_HandleTypeDef *i2c,
   control_state.d_term = 0.0f;
   control_state.i_term = 0.0f;
   control_state.command = 0.0f;
+  control_state.line_turn = 0.0f;
   control_state.controller_enabled = 0U;
+  control_state.qtr_position = QTR_LINE_CENTER;
+  control_state.qtr_error = 0;
+  control_state.qtr_line_found = 0U;
+  control_state.qtr_valid = 0U;
+  for (uint32_t i = 0U; i < QTR_SENSOR_COUNT; i++) {
+    control_state.qtr_raw[i] = 0U;
+    control_state.qtr_calibrated[i] = 0U;
+  }
 #if ENABLE_TELEMETRY
   control_state.display_pending = 0U;
 #endif
   Motion_Init();
+  LineController_Reset();
   upright_angle_deg = 0.0f;
   BalancePID_Reset(&pid_state);
 
@@ -175,9 +222,6 @@ HAL_StatusTypeDef RobotControl_Init(I2C_HandleTypeDef *i2c,
   if (!IMU_CalibrateGyroscope(CAL_SAMPLES, 10U)) return HAL_ERROR;
 
   if (!CalibrateUprightReference()) return HAL_ERROR;
-#if ENABLE_TELEMETRY
-  RobotTelemetry_PrintUprightReference(upright_angle_deg);
-#endif
 
   if (MotorDriver_StartPWM() != HAL_OK) return HAL_ERROR;
 
@@ -197,6 +241,12 @@ void RobotControl_Tick(void) {
   float upright_error_deg;
   float error_deg;
   float command = 0.0f;
+  float turn = 0.0f;
+  float left_command;
+  float right_command;
+  uint8_t line_found;
+  uint8_t line_recent;
+  QTR_Reading qtr_reading;
   BalancePID_Terms terms = {0.0f, 0.0f, 0.0f};
 
   if (!IMU_ReadBalanceSample(&accel_angle_deg, &gyro_rate_dps)) {
@@ -215,6 +265,26 @@ void RobotControl_Tick(void) {
   control_state.gyro_rate_dps = gyro_rate_dps;
   control_state.filtered_angle_deg = filtered_angle_deg;
 
+  QTR_GetReading(&qtr_reading);
+  for (uint32_t i = 0U; i < QTR_SENSOR_COUNT; i++) {
+    control_state.qtr_raw[i] = qtr_reading.raw[i];
+    control_state.qtr_calibrated[i] = qtr_reading.calibrated[i];
+  }
+  control_state.qtr_position = qtr_reading.line_position;
+  control_state.qtr_error = qtr_reading.line_error;
+  control_state.qtr_line_found = qtr_reading.line_found;
+  control_state.qtr_valid = qtr_reading.valid;
+  line_found = (qtr_reading.valid != 0U && qtr_reading.line_found != 0U)
+                   ? 1U
+                   : 0U;
+  line_recent = line_found;
+  if (line_recent == 0U && qtr_reading.valid != 0U &&
+      qtr_reading.last_line_tick != 0U &&
+      (uint32_t)(HAL_GetTick() - qtr_reading.last_line_tick) <=
+          QTR_LINE_LOST_MS) {
+    line_recent = 1U;
+  }
+
   upright_error_deg = BalancePID_AngleError(
       filtered_angle_deg, upright_angle_deg, 0.0f);
   if (!isfinite(upright_error_deg) ||
@@ -224,7 +294,7 @@ void RobotControl_Tick(void) {
   }
 
   if (control_state.controller_enabled != 0U) {
-    Motion_Update(upright_error_deg);
+    Motion_Update(upright_error_deg, line_found, line_recent);
   } else {
     Motion_Reset();
   }
@@ -250,8 +320,19 @@ void RobotControl_Tick(void) {
   control_state.i_term = terms.i_term;
   control_state.command = command;
 
+  if (control_state.controller_enabled != 0U &&
+      Motion_GetState() == MOTION_STATE_FOLLOWING &&
+      line_recent != 0U) {
+    turn = LineController_Update((float)qtr_reading.line_error, line_found);
+  } else {
+    LineController_Reset();
+  }
+  control_state.line_turn = turn;
+
   if (control_state.controller_enabled != 0U) {
-    MotorDriver_Drive(command);
+    left_command = command + turn;
+    right_command = command - turn;
+    MotorDriver_DriveDifferential(left_command, right_command);
   } else {
     MotorDriver_Stop();
     BalancePID_Reset(&pid_state);
@@ -288,7 +369,16 @@ void RobotControl_Service(void) {
   frame.d_term = control_state.d_term;
   frame.i_term = control_state.i_term;
   frame.command = control_state.command;
+  frame.line_turn = control_state.line_turn;
   frame.controller_enabled = control_state.controller_enabled;
+  for (uint32_t i = 0U; i < QTR_SENSOR_COUNT; i++) {
+    frame.qtr_raw[i] = control_state.qtr_raw[i];
+    frame.qtr_calibrated[i] = control_state.qtr_calibrated[i];
+  }
+  frame.qtr_position = control_state.qtr_position;
+  frame.qtr_error = control_state.qtr_error;
+  frame.qtr_line_found = control_state.qtr_line_found;
+  frame.qtr_valid = control_state.qtr_valid;
   frame.i2c_errors = IMU_GetI2CErrors();
   MotorDriver_GetAppliedPWM(&right_pwm, &left_pwm);
   frame.right_pwm = right_pwm;

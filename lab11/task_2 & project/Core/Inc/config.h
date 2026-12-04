@@ -31,6 +31,24 @@
 #define MOTION_START_DELAY_MS 2000U   // require this long of stable balancing
 #define MOTION_STABLE_DEG     2.0f    // upright angle window for starting
 #define MOTION_DEBOUNCE_MS    50U     // ignore button contact bounce
+
+/* QTR-8RC analog sensor input and line steering settings */
+#define QTR_SENSOR_COUNT      8U
+#define QTR_SAMPLE_PERIOD_MS  10U
+#define QTR_STALE_MS          100U
+#define QTR_LINE_LOST_MS      250U
+#define QTR_BLACK_THRESHOLD   600U
+#define QTR_WHITE_THRESHOLD   400U
+#define QTR_NOISE_THRESHOLD   100U
+#define QTR_LINE_CENTER       3500U
+#define QTR_REVERSE_ORDER     0U      // set 1 if S1 is physically on the right
+#define LINE_KP               0.04f
+#define LINE_KI               0.0f    // start with PD steering; tune only after floor tests
+#define LINE_KD               0.0005f
+#define LINE_I_LIMIT          1000.0f
+#define LINE_TURN_LIMIT       180.0f
+#define LINE_STEERING_SIGN    1.0f    // set -1 if it steers away from the line
+
 #define I_LIMIT               20.0f    // unweighted integral accumulator limit
 #define FALL_ANGLE_DEG        45.0f
 

@@ -102,7 +102,8 @@ static uint8_t Motion_RampToward(float target) {
   return 1U;
 }
 
-void Motion_Update(float upright_error_deg) {
+void Motion_Update(float upright_error_deg, uint8_t line_found,
+                   uint8_t line_recent) {
   uint32_t now = HAL_GetTick();
   uint8_t pressed = Button_PressedEvent();
 
@@ -118,7 +119,8 @@ void Motion_Update(float upright_error_deg) {
     case MOTION_STATE_WAITING:
       /* Keep balancing at the upright reference while waiting for stability. */
       motion.tilt_deg = 0.0f;
-      if (fabsf(upright_error_deg) <= MOTION_STABLE_DEG) {
+      if (line_found != 0U &&
+          fabsf(upright_error_deg) <= MOTION_STABLE_DEG) {
         if (motion.stability_timing == 0U) {
           motion.stability_timing = 1U;
           motion.stable_start_tick = now;
@@ -133,12 +135,17 @@ void Motion_Update(float upright_error_deg) {
       break;
 
     case MOTION_STATE_RAMPING:
-      if (Motion_RampToward(Motion_TargetTilt()) != 0U)
-        motion.state = MOTION_STATE_FORWARD;
+      if (line_found != 0U) {
+        if (Motion_RampToward(Motion_TargetTilt()) != 0U)
+          motion.state = MOTION_STATE_FOLLOWING;
+      } else {
+        motion.tilt_deg = 0.0f;
+      }
       break;
 
-    case MOTION_STATE_FORWARD:
-      /* Keep the forward angle target until the MCU is reset. */
+    case MOTION_STATE_FOLLOWING:
+      /* Keep following the last seen direction briefly, then return upright. */
+      motion.tilt_deg = (line_recent != 0U) ? Motion_TargetTilt() : 0.0f;
       break;
 
     default:
