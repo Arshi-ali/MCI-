@@ -50,8 +50,6 @@ TIM_HandleTypeDef htim6;
 
 UART_HandleTypeDef huart1;
 
-PCD_HandleTypeDef hpcd_USB_FS;
-
 /* USER CODE BEGIN PV */
 
 /* USER CODE END PV */
@@ -61,10 +59,9 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_SPI1_Init(void);
-static void MX_USB_PCD_Init(void);
-static void MX_TIM3_Init(void);
+static void MX_TIM3_Init(void);    // 1khz PWM timer for motors
 static void MX_USART1_UART_Init(void);
-static void MX_TIM6_Init(void);
+static void MX_TIM6_Init(void); // 100hz control timer
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -83,7 +80,7 @@ int main(void)
 
   /* USER CODE BEGIN 1 */
 
-  /* USER CODE END 1 */
+  /* USER CODE END 1 *
 
   /* MCU Configuration--------------------------------------------------------*/
 
@@ -105,23 +102,22 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   MX_SPI1_Init();
-  MX_USB_PCD_Init();
   MX_TIM3_Init();
   MX_USART1_UART_Init();
   MX_TIM6_Init();
   /* USER CODE BEGIN 2 */
-  if (QTR_Init() != HAL_OK)
+  if (QTR_Init() != HAL_OK)   // Initialize the QTR sensor array
   {
     Error_Handler();
   }
 
-  if (RobotControl_Init(&hi2c1, &hspi1, &htim3, &huart1) != HAL_OK)
+  if (RobotControl_Init(&hi2c1, &hspi1, &htim3, &huart1) != HAL_OK) // Initialize the robot control module
   {
     Error_Handler();
   }
 
   // Start the 100 Hz control timer only after all modules are ready.
-  if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK)
+  if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) 
   {
     Error_Handler();
   }
@@ -180,11 +176,10 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
-  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USB|RCC_PERIPHCLK_USART1
-                              |RCC_PERIPHCLK_I2C1;
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USART1|
+                              RCC_PERIPHCLK_I2C1;
   PeriphClkInit.Usart1ClockSelection = RCC_USART1CLKSOURCE_PCLK2;
   PeriphClkInit.I2c1ClockSelection = RCC_I2C1CLKSOURCE_HSI;
-  PeriphClkInit.USBClockSelection = RCC_USBCLKSOURCE_PLL;
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
@@ -412,37 +407,6 @@ static void MX_USART1_UART_Init(void)
   /* USER CODE BEGIN USART1_Init 2 */
 
   /* USER CODE END USART1_Init 2 */
-
-}
-
-/**
-  * @brief USB Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USB_PCD_Init(void)
-{
-
-  /* USER CODE BEGIN USB_Init 0 */
-
-  /* USER CODE END USB_Init 0 */
-
-  /* USER CODE BEGIN USB_Init 1 */
-
-  /* USER CODE END USB_Init 1 */
-  hpcd_USB_FS.Instance = USB;
-  hpcd_USB_FS.Init.dev_endpoints = 8;
-  hpcd_USB_FS.Init.speed = PCD_SPEED_FULL;
-  hpcd_USB_FS.Init.phy_itface = PCD_PHY_EMBEDDED;
-  hpcd_USB_FS.Init.low_power_enable = DISABLE;
-  hpcd_USB_FS.Init.battery_charging_enable = DISABLE;
-  if (HAL_PCD_Init(&hpcd_USB_FS) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USB_Init 2 */
-
-  /* USER CODE END USB_Init 2 */
 
 }
 

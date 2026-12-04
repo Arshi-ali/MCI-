@@ -30,6 +30,8 @@ typedef struct {
   volatile float command;
   volatile float line_turn;
   volatile uint8_t controller_enabled;
+  volatile uint32_t mcu_tick_ms;
+  volatile uint8_t qtr_black_mask;
   volatile uint16_t qtr_raw[QTR_SENSOR_COUNT];
   volatile uint16_t qtr_calibrated[QTR_SENSOR_COUNT];
   volatile uint16_t qtr_position;
@@ -195,6 +197,8 @@ HAL_StatusTypeDef RobotControl_Init(I2C_HandleTypeDef *i2c,
   control_state.command = 0.0f;
   control_state.line_turn = 0.0f;
   control_state.controller_enabled = 0U;
+  control_state.mcu_tick_ms = 0U;
+  control_state.qtr_black_mask = 0U;
   control_state.qtr_position = QTR_LINE_CENTER;
   control_state.qtr_error = 0;
   control_state.qtr_line_found = 0U;
@@ -274,6 +278,8 @@ void RobotControl_Tick(void) {
   control_state.qtr_error = qtr_reading.line_error;
   control_state.qtr_line_found = qtr_reading.line_found;
   control_state.qtr_valid = qtr_reading.valid;
+  control_state.qtr_black_mask = qtr_reading.black_mask;
+  control_state.mcu_tick_ms = HAL_GetTick();
   line_found = (qtr_reading.valid != 0U && qtr_reading.line_found != 0U)
                    ? 1U
                    : 0U;
@@ -371,6 +377,8 @@ void RobotControl_Service(void) {
   frame.command = control_state.command;
   frame.line_turn = control_state.line_turn;
   frame.controller_enabled = control_state.controller_enabled;
+  frame.mcu_tick_ms = control_state.mcu_tick_ms;
+  frame.qtr_black_mask = control_state.qtr_black_mask;
   for (uint32_t i = 0U; i < QTR_SENSOR_COUNT; i++) {
     frame.qtr_raw[i] = control_state.qtr_raw[i];
     frame.qtr_calibrated[i] = control_state.qtr_calibrated[i];

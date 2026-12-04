@@ -70,7 +70,6 @@ static HAL_StatusTypeDef ADC_Initialize(ADC_HandleTypeDef *handle,
   handle->Init.ExternalTrigConv = ADC_SOFTWARE_START;
   handle->Init.DataAlign = ADC_DATAALIGN_RIGHT;
   handle->Init.NbrOfConversion = 1U;
-  handle->Init.DMAContinuousRequests = DISABLE;
   handle->Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   handle->Init.LowPowerAutoWait = DISABLE;
   handle->Init.Overrun = ADC_OVR_DATA_OVERWRITTEN;

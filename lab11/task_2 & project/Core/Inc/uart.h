@@ -18,6 +18,8 @@ typedef struct {
   int16_t right_pwm;
   uint32_t i2c_errors;
   int16_t left_pwm;
+  uint32_t mcu_tick_ms;
+  uint8_t qtr_black_mask;
   uint16_t qtr_raw[8];
   uint16_t qtr_calibrated[8];
   uint16_t qtr_position;

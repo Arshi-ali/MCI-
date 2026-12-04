@@ -24,7 +24,7 @@
 #define KI                    2.0f
 #define ANGLE_TRIM_DEG        0.0f
 #define ENABLE_TELEMETRY      1U      // 1 = print diagnostics on USART1
-#define MOTION_TILT_DEG       4.0f    // forward lean target for straight motion
+#define MOTION_TILT_DEG       3.0f    // forward lean target for straight motion
 #define MOTION_MAX_TILT_DEG   4.0f    // limit the commanded lean
 #define MOTION_RAMP_DEG_SEC   0.5f    // ramp the lean in gradually
 #define MOTION_FORWARD_SIGN   1.0f    // set -1.0f if the robot leans backward
